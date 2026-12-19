@@ -1,0 +1,174 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+permissions:
+  contents: read
+
+jobs:
+  linux-x64:
+    name: Linux x86-64 (GCC Release + Clang ASan/UBSan)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build and media verification dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ninja-build ffmpeg clang python3
+
+      - name: Configure and build Release (GCC, -Werror)
+        run: |
+          cmake -S . -B build-release -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=gcc \
+            -DCMAKE_CXX_COMPILER=g++ \
+            -DDR_WARNINGS_AS_ERRORS=ON
+          cmake --build build-release --parallel
+
+      - name: Run CI verification suite (Release)
+        run: bash tests/run_ci_tests.sh build-release
+
+      - name: Configure and build Debug with ASan + UBSan (Clang, -Werror)
+        run: |
+          cmake -S . -B build-asan -G Ninja \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_C_COMPILER=clang \
+            -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_C_FLAGS="-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer" \
+            -DCMAKE_CXX_FLAGS="-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined" \
+            -DCMAKE_SHARED_LINKER_FLAGS="-fsanitize=address,undefined" \
+            -DDR_WARNINGS_AS_ERRORS=ON
+          cmake --build build-asan --parallel
+
+      - name: Run CI verification suite (ASan + UBSan)
+        env:
+          ASAN_OPTIONS: "detect_leaks=1"
+          UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1"
+        run: bash tests/run_ci_tests.sh build-asan
+
+  macos-arm64:
+    name: macOS ARM64 (Apple Clang Release)
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Ensure ninja and ffmpeg are installed
+        run: |
+          command -v ninja >/dev/null 2>&1 || brew install ninja
+          command -v ffmpeg >/dev/null 2>&1 || brew install ffmpeg
+
+      - name: Configure and build Release (Apple Clang ARM64, -Werror)
+        run: |
+          cmake -S . -B build-release -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DDR_WARNINGS_AS_ERRORS=ON
+          cmake --build build-release --parallel
+
+      - name: Verify ARM64 scalar SIMD dispatch
+        run: |
+          HELP_OUT="$(./build-release/deckard-recover --help)"
+          if [[ "${HELP_OUT}" != *"SIMD backend: Scalar"* ]]; then
+            echo "Expected Scalar SIMD backend on ARM64" >&2
+            echo "${HELP_OUT}" >&2
+            exit 1
+          fi
+
+      - name: Run CI verification suite (macOS ARM64)
+        run: bash tests/run_ci_tests.sh build-release
+
+  windows-x64:
+    name: Windows x64 (MSVC /W4 /O2 /WX)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure and build Release (MSVC /W4 /O2 /WX via Ninja)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vsPath) { throw "Visual Studio C++ toolchain not found" }
+          $vcvars = Join-Path $vsPath "VC\Auxiliary\Build\vcvars64.bat"
+          $buildLog = "build_msvc.log"
+          cmd /c "call `"$vcvars`" >nul && cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DDR_WARNINGS_AS_ERRORS=ON && cmake --build build --parallel" 2>&1 | Tee-Object -FilePath $buildLog
+          if ($LASTEXITCODE -ne 0) { throw "MSVC build failed with exit code $LASTEXITCODE" }
+          $warns = Select-String -Path $buildLog -Pattern "warning [CD]\d+:"
+          if ($warns) {
+            Write-Host "Compiler warnings detected:"
+            $warns | ForEach-Object { Write-Host $_.Line }
+            throw "Expected 0 MSVC compiler warnings"
+          }
+
+      - name: Run CLI, C ABI, Security, and Recovery Verification
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          .\build\deckard-recover.exe --help
+          if ($LASTEXITCODE -ne 0) { throw "deckard-recover --help failed" }
+
+          .\build\test_security.exe
+          if ($LASTEXITCODE -ne 0) { throw "test_security failed" }
+
+          .\build\c_abi_test.exe
+          if ($LASTEXITCODE -ne 0) { throw "c_abi_test smoke failed" }
+
+          $ffmpeg = Get-Command ffmpeg -ErrorAction SilentlyContinue
+          if (-not $ffmpeg) {
+            Write-Host "ffmpeg not found in PATH; skipping ffmpeg framemd5 check"
+            exit 0
+          }
+
+          $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("deckard-recover-win-ci-" + [System.Guid]::NewGuid().ToString("N"))
+          New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+          try {
+            $srcH264 = Join-Path $tmp "src_h264.mp4"
+            $srcProRes = Join-Path $tmp "src_prores.mov"
+            $brkH264 = Join-Path $tmp "brk_h264.rsv"
+            $fixH264 = Join-Path $tmp "fix_h264.mp4"
+            $brkProRes = Join-Path $tmp "brk_prores.mov"
+            $fixProRes = Join-Path $tmp "fix_prores.mov"
+
+            & $ffmpeg.Source -v error -y -f lavfi -i "testsrc2=size=640x360:rate=24:duration=3" -f lavfi -i "sine=frequency=440:sample_rate=48000:duration=3" -filter_complex "[1:a]pan=stereo|c0=c0|c1=c0[a0]" -map 0:v:0 -map "[a0]" -c:v libx264 -pix_fmt yuv420p -preset ultrafast -bf 2 -g 24 -c:a aac -b:a 128k $srcH264
+            if ($LASTEXITCODE -ne 0) { throw "ffmpeg H.264 fixture failed" }
+
+            & $ffmpeg.Source -v error -y -f lavfi -i "testsrc2=size=640x360:rate=24000/1001:duration=2" -c:v prores_ks -profile:v 3 -pix_fmt yuv422p10le -an $srcProRes
+            if ($LASTEXITCODE -ne 0) { throw "ffmpeg ProRes fixture failed" }
+
+            .\build\deckard-recover.exe aac-selftest $srcH264
+            if ($LASTEXITCODE -ne 0) { throw "aac-selftest failed" }
+
+            .\build\corrupt_gen.exe rsv-zero-tail $srcH264 $brkH264 --ratio 0.78
+            if ($LASTEXITCODE -ne 0) { throw "corrupt_gen rsv-zero-tail failed" }
+
+            .\build\deckard-recover.exe recover $brkH264 --ref $srcH264 --virtual-moov-test -o $fixH264
+            if ($LASTEXITCODE -ne 0) { throw "H.264 recovery failed" }
+
+            .\build\c_abi_test.exe $brkH264 $srcH264
+            if ($LASTEXITCODE -ne 0) { throw "c_abi_test H.264 virtual moov failed" }
+
+            .\build\corrupt_gen.exe hard-eof-zero $srcProRes $brkProRes --ratio 0.75
+            if ($LASTEXITCODE -ne 0) { throw "corrupt_gen ProRes failed" }
+
+            .\build\deckard-recover.exe recover $brkProRes --blind -o $fixProRes
+            if ($LASTEXITCODE -ne 0) { throw "Blind ProRes recovery failed" }
+
+            .\build\c_abi_test.exe $brkProRes
+            if ($LASTEXITCODE -ne 0) { throw "c_abi_test ProRes virtual moov failed" }
+
+            & $ffmpeg.Source -v error -y -i $fixH264 -map 0:v:0 -map 0:a:0 -f null -
+            if ($LASTEXITCODE -ne 0) { throw "ffmpeg decode failed on repaired H.264" }
+
+            & $ffmpeg.Source -v error -y -i $fixProRes -map 0:v:0 -f null -
+            if ($LASTEXITCODE -ne 0) { throw "ffmpeg decode failed on repaired ProRes" }
+
+            Write-Host "Windows CI end-to-end recovery check: PASS"
+          } finally {
+            Remove-Item -Path $tmp -Recurse -Force -ErrorAction SilentlyContinue
+          }
